@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Touch Jump & Run</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            touch-action: none;
+            -webkit-touch-callout: none;
+            -webkit-user-select: none;
+            -khtml-user-select: none;
+            -moz-user-select: none;
+            -ms-user-select: none;
+            user-select: none;
+        }
+        
+        body {
+            background: #0f0f1e;
+            overflow: hidden;
+            font-family: 'Courier New', monospace;
+        }
+        
+        #gameCanvas {
+            display: block;
+            background: linear-gradient(to bottom, #1a1a2e 0%, #16213e 100%);
+            image-rendering: pixelated;
+            image-rendering: crisp-edges;
+        }
+        
+        #ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: #fff;
+            font-size: 18px;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.8);
+            pointer-events: none;
+        }
+        
+        #startScreen {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.9);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            color: white;
+            z-index: 10;
+        }
+        
+        #startScreen h1 {
+            font-size: 32px;
+            margin-bottom: 20px;
+            color: #00ff88;
+            text-align: center;
+        }
+        
+        #startScreen p {
+            font-size: 16px;
+            margin-bottom: 30px;
+            text-align: center;
+            padding: 0 20px;
+            line-height: 1.5;
+        }
+        
+        #startBtn {
+            padding: 15px 40px;
+            font-size: 20px;
+            background: #00ff88;
+            color: #000;
+            border: none;
+            border-radius: 30px;
+            cursor: pointer;
+            font-weight: bold;
+            box-shadow: 0 4px 15px rgba(0,255,136,0.4);
+        }
+        
+        #startBtn:active {
+            transform: scale(0.95);
+        }
+    </style>
+</head>
+<body>
+    <canvas id="gameCanvas"></canvas>
+    
+    <div id="ui">
+        <div>Score: <span id="score">0</span></div>
+        <div style="font-size: 12px; margin-top: 5px;"> coins</div>
+    </div>
+    
+    <div id="startScreen">
+        <h1>Touch Jump & Run</h1>
+        <p>
+← → : Bewegen (links/rechts Touch)<br>
+[SPRINGEN] : Grüner Button rechts<br>
+Sammle alle Coins!
+        </p>
+        <button id="startBtn">SPIEL STARTEN</button>
+    </div>
+
+<script>
+// Konfiguration
+const CONFIG = {
+    gravity: 0.6,
+    jumpPower: -13,
+    moveSpeed: 5,
+    coyoteTime: 6, // Frames (100ms bei 60fps)
+    colors: {
+        player: '#00ff88',
+        platform: '#e94560',
+        platformTop: '#ff6b6b',
+        coin: '#ffd93d',
+        btnLeft: 'rgba(255,255,255,0.2)',
+        btnRight: 'rgba(255,255,255,0.2)',
+        btnJump: 'rgba(0,255,136,0.3)'
+    }
+};
+
+// Canvas Setup
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+let width, height;
+
+function resize() {
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = width;
+    canvas.height = height;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Audio Context (für Jump-Sound)
+let audioCtx = null;
+function initAudio() {
+    if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+    }
+}
+
+function playSound(type) {
+    if (!audioCtx) return;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    
+    if (type === 'jump') {
+        osc.frequency.setValueAtTime(300, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(600, audioCtx.currentTime + 0.1);
+        gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+        osc.start(audioCtx.currentTime);
+        osc.stop(audioCtx.currentTime + 0.1);
+    } else if (type === 'coin') {
+        osc.frequency.setValueAtTime(800, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(1200, audioCtx.currentTime + 0.1);
+        gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+        osc.start(audioCtx.currentTime);
+        osc.stop(audioCtx.currentTime + 0.1);
+    }
+}
+
+// Touch Input Manager
+class TouchInput {
+    constructor() {
+        this.left = false;
+        this.right = false;
+        this.jump = false;
+        this.jumpPressed = false; // Einmaliger Trigger
+        
+        this.btnSize = Math.min(width * 0.15, 80);
+        this.jumpBtnSize = Math.min(width * 0.2, 100);
+        
+        // Touch-Zonen definieren
+        this.zones = {
+            left: { x: 20, y: height - this.btnSize - 20, w: this.btnSize, h: this.btnSize },
+            right: { x: 20 + this.btnSize + 20, y: height - this.btnSize - 20, w: this.btnSize, h: this.btnSize },
+            jump: { x: width - this.jumpBtnSize - 20, y: height - this.jumpBtnSize - 20, w: this.jumpBtnSize, h: this.jumpBtnSize }
+        };
+        
+        this.setupListeners();
+    }
+    
+    setupListeners() {
+        const updateTouch = (e) => {
+            e.preventDefault();
+            initAudio();
+            
+            this.left = false;
+            this.right = false;
+            this.jump = false;
+            
+            for (let i = 0; i < e.touches.length; i++) {
+                const t = e.touches[i];
+                const x = t.clientX;
+                const y = t.clientY;
+                
+                // Links Button
+                if (x >= this.zones.left.x && x <= this.zones.left.x + this.zones.left.w &&
+                    y >= this.zones.left.y && y <= this.zones.left.y + this.zones.left.h) {
+                    this.left = true;
+                }
+                
+                // Rechts Button
+                if (x >= this.zones.right.x && x <= this.zones.right.x + this.zones.right.w &&
+                    y >= this.zones.right.y && y <= this.zones.right.y + this.zones.right.h) {
+                    this.right = true;
+                }
+                
+                // Sprung Button
+                if (x >= this.zones.jump.x && x <= this.zones.jump.x + this.zones.jump.w &&
+                    y >= this.zones.jump.y && y <= this.zones.jump.y + this.zones.jump.h) {
+                    if (!this.jumpPrev) this.jumpPressed = true;
+                    this.jump = true;
+                }
+            }
+        };
+        
+        canvas.addEventListener('touchstart', updateTouch, {passive: false});
+        canvas.addEventListener('touchmove', updateTouch, {passive: false});
+        canvas.addEventListener('touchend', (e) => {
+            e.preventDefault();
+            if (e.touches.length === 0) {
+                this.left = false;
+                this.right = false;
+                this.jump = false;
+            } else {
+                updateTouch(e);
+            }
+        });
+        
+        // Keyboard Fallback für Desktop-Tests
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowLeft') this.left = true;
+            if (e.key === 'ArrowRight') this.right = true;
+            if (e.key === ' ' || e.key === 'ArrowUp') {
+                if (!this.jumpPrev) this.jumpPressed = true;
+                this.jump = true;
+            }
+        });
+        
+        window.addEventListener('keyup', (e) => {
+            if (e.key === 'ArrowLeft') this.left = false;
+            if (e.key === 'ArrowRight') this.right = false;
+            if (e.key === ' ' || e.key === 'ArrowUp') this.jump = false;
+        });
+    }
+    
+    update() {
+        this.jumpPrev = this.jump;
+        if (this.jumpPressed) this.jumpPressed = false;
+        
+        // Positionen bei Resize aktualisieren
+        this.btnSize = Math.min(width * 0.15, 80);
+        this.jumpBtnSize = Math.min(width * 0.2, 100);
+        this.zones.left = { x: 20, y: height - this.btnSize - 20, w: this.btnSize, h: this.btnSize };
+        this.zones.right = { x: 20 + this.btnSize + 20, y: height - this.btnSize - 20, w: this.btnSize, h: this.btnSize };
+        this.zones.jump = { x: width - this.jumpBtnSize - 20, y: height - this.jumpBtnSize - 20, w: this.jumpBtnSize, h: this.jumpBtnSize };
+    }
+    
+    draw(ctx) {
+        // Touch-Buttons zeichnen
+        ctx.save();
+        
+        // Links
+        ctx.fillStyle = this.left ? 'rgba(255,255,255,0.5)' : CONFIG.colors.btnLeft;
+        ctx.fillRect(this.zones.left.x, this.zones.left.y, this.zones.left.w, this.zones.left.h);
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(this.zones.left.x, this.zones.left.y, this.zones.left.w, this.zones.left.h);
+        ctx.fillStyle = '#fff';
+        ctx.font = '24px Arial';
+        ctx.fillText('←', this.zones.left.x + this.zones.left.w/2 - 10, this.zones.left.y + this.zones.left.h/2 + 8);
+        
+        // Rechts
+        ctx.fillStyle = this.right ? 'rgba(255,255,255,0.5)' : CONFIG.colors.btnRight;
+        ctx.fillRect(this.zones.right.x, this.zones.right.y, this.zones.right.w, this.zones.right.h);
+        ctx.strokeRect(this.zones.right.x, this.zones.right.y, this.zones.right.w, this.zones.right.h);
+        ctx.fillStyle = '#fff';
+        ctx.fillText('→', this.zones.right.x + this.zones.right.w/2 - 10, this.zones.right.y + this.zones.right.h/2 + 8);
+        
+        // Sprung
+        ctx.fillStyle = this.jump ? 'rgba(0,255,136,0.6)' : CONFIG.colors.btnJump;
+        ctx.beginPath();
+        ctx.arc(this.zones.jump.x + this.zones.jump.w/2, this.zones.jump.y + this.zones.jump.h/2, 
+                this.zones.jump.w/2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#00ff88';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        ctx.fillStyle = '#00ff88';
+        ctx.font = 'bold 16px Arial';
+        ctx.fillText('JUMP', this.zones.jump.x + this.zones.jump.w/2 - 22, this.zones.jump.y + this.zones.jump.h/2 + 5);
+        
+        ctx.restore();
+    }
+}
+
+// Spiel-Entitäten
+class Player {
+    constructor(x, y) {
+        this.x = x;
+        this.y = y;
+        this.w = 30;
+        this.h = 40;
+        this.vx = 0;
+        this.vy = 0;
+        this.grounded = false;
+        this.coyoteCounter = 0;
+        this.jumpBuffer = 0;
+        this.dead = false;
+        this.trail = []; // Für Trail-Effekt
+    }
+    
+    update(input, platforms) {
+        // Bewegung
+        if (input.left) this.vx = -CONFIG.moveSpeed;
+        else if (input.right) this.vx = CONFIG.moveSpeed;
+        else this.vx *= 0.8; // Reibung
+        
+        // Sprung-Puffer
+        if (input.jumpPressed) this.jumpBuffer = 5;
+        if (this.jumpBuffer > 0) this.jumpBuffer--;
+        
+        // Coyote Time
+        if (this.grounded) {
+            this.coyoteCounter = CONFIG.coyoteTime;
+        } else {
+            this.coyoteCounter--;
+            this.vy += CONFIG.gravity;
+        }
+        
+        // Sprung ausführen
+        if (this.jumpBuffer > 0 && this.coyoteCounter > 0) {
+            this.vy = CONFIG.jumpPower;
+            this.jumpBuffer = 0;
+            this.coyoteCounter = 0;
+            this.grounded = false;
+            playSound('jump');
+            
+            // Partikel-Effekt
+            createParticles(this.x + this.w/2, this.y + this.h, '#fff', 5);
+        }
+        
+        // Variable Sprunghöhe
+        if (!input.jump && this.vy < 0) {
+            this.vy *= 0.7;
+        }
+        
+        // Position aktualisieren
+        this.x += this.vx;
+        this.y += this.vy;
+        
+        // Welt-Grenzen
+        if (this.x < 0) this.x = 0;
+        if (this.x > width - this.w) this.x = width - this.w;
+        
+        // Kollision mit Plattformen
+        this.grounded = false;
+        
+        for (let plat of platforms) {
+            if (this.checkCollision(plat)) {
+                // Kollision von oben (Landung)
+                if (this.vy > 0 && this.y < plat.y) {
+                    this.y = plat.y - this.h;
+                    this.vy = 0;
+                    this.grounded = true;
+                }
+                // Kollision von unten
+                else if (this.vy < 0 && this.y > plat.y) {
+                    this.y = plat.y + plat.h;
+                    this.vy = 0;
+                }
+                // Von links
+                else if (this.vx > 0 && this.x < plat.x) {
+                    this.x = plat.x - this.w;
+                    this.vx = 0;
+                }
+                // Von rechts
+                else if (this.vx < 0 && this.x > plat.x) {
+                    this.x = plat.x + plat.w;
+                    this.vx = 0;
+                }
+            }
+        }
+        
+        // Tod durch Fallen
+        if (this.y > height) {
+            this.respawn();
+        }
+        
+        // Trail-Effekt
+        if (Math.abs(this.vx) > 1 || Math.abs(this.vy) > 1) {
+            this.trail.push({x: this.x, y: this.y, alpha: 0.5});
+        }
+        if (this.trail.length > 10) this.trail.shift();
+    }
+    
+    checkCollision(plat) {
+        return this.x < plat.x + plat.w &&
+               this.x + this.w > plat.x &&
+               this.y < plat.y + plat.h &&
+               this.y + this.h > plat.y;
+    }
+    
+    respawn() {
+        this.x = 50;
+        this.y = height - 150;
+        this.vx = 0;
+        this.vy = 0;
+        this.dead = false;
+    }
+    
+    draw(ctx) {
+        // Trail zeichnen
+        this.trail.forEach((t, i) => {
+            t.alpha -= 0.05;
+            if (t.alpha > 0) {
+                ctx.fillStyle = `rgba(0,255,136,${t.alpha})`;
+                ctx.fillRect(t.x, t.y, this.w, this.h);
+            }
+        });
+        this.trail = this.trail.filter(t => t.alpha > 0);
+        
+        // Spieler
+        ctx.fillStyle = CONFIG.colors.player;
+        ctx.fillRect(this.x, this.y, this.w, this.h);
+        
+        // Augen (Richtung zeigen)
+        ctx.fillStyle = '#000';
+        const lookDir = this.vx >= 0 ? 1 : -1;
+        ctx.fillRect(this.x + (lookDir > 0 ? 18 : 4), this.y + 8, 8, 8);
+    }
+}
+
+class Platform {
+    constructor(x, y, w, h) {
+        this.x = x;
+        this.y = y;
+        this.w = w;
+        this.h = h;
+    }
+    
+    draw(ctx) {
+        // 3D-Effekt
+        ctx.fillStyle = '#0f3460';
+        ctx.fillRect(this.x, this.y + 5, this.w, this.h);
+        
+        // Oberfläche
+        ctx.fillStyle = CONFIG.colors.platform;
+        ctx.fillRect(this.x, this.y, this.w, this.h);
+        ctx.fillStyle = CONFIG.colors.platformTop;
+        ctx.fillRect(this.x, this.y, this.w, 4);
+    }
+}
+
+class Coin {
+    constructor(x, y) {
+        this.x = x;
+        this.y = y;
+        this.r = 10;
+        this.collected = false;
+        this.bobOffset = Math.random() * Math.PI * 2;
+    }
+    
+    update() {
+        this.bobOffset += 0.05;
+    }
+    
+    draw(ctx) {
+        if (this.collected) return;
+        
+        const y = this.y + Math.sin(this.bobOffset) * 5;
+        
+        ctx.fillStyle = CONFIG.colors.coin;
+        ctx.beginPath();
+        ctx.arc(this.x, y, this.r, 0, Math.PI * 2);
+        ctx.fill();
+        
+        // Glanz
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(this.x - 3, y - 3, this.r/3, 0, Math.PI * 2);
+        ctx.fill();
+    }
+}
+
+// Partikel-System
+let particles = [];
+function createParticles(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+        particles.push({
+            x: x,
+            y: y,
+            vx: (Math.random() - 0.5) * 4,
+            vy: (Math.random() - 0.5) * 4,
+            life: 1.0,
+            color: color
+        });
+    }
+}
+
+function updateParticles() {
+    particles.forEach(p => {
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life -= 0.02;
+        p.vy += 0.1;
+    });
+    particles = particles.filter(p => p.life > 0);
+}
+
+function drawParticles(ctx) {
+    particles.forEach(p => {
+        ctx.globalAlpha = p.life;
+        ctx.fillStyle = p.color;
+        ctx.fillRect(p.x, p.y, 4, 4);
+    });
+    ctx.globalAlpha = 1;
+}
+
+// Level-Generation
+function createLevel() {
+    const platforms = [];
+    const coins = [];
+    
+    // Boden
+    platforms.push(new Platform(0, height - 40, width, 40));
+    
+    // Plattformen (abhängig von Bildschirmgröße)
+    const isMobile = width < 600;
+    const platHeight = isMobile ? 120 : 80;
+    
+    // Etwas zufälliges Layout
+    const positions = isMobile ? 
+        [[100, height-180], [width-200, height-280], [width/2-75, height-380], [50, height-480], [width-150, height-580]] :
+        [[200, height-150], [500, height-250], [800, height-350], [300, height-450], [700, height-550)];
+    
+    positions.forEach((pos, i) => {
+        if (pos[0] < width - 150) {
+            platforms.push(new Platform(pos[0], pos[1], 150, 30));
+            // Coin auf jeder Plattform
+            coins.push(new Coin(pos[0] + 75, pos[1] - 20));
+        }
+    });
+    
+    return { platforms, coins };
+}
+
+// Haupt-Spiel
+class Game {
+    constructor() {
+        this.input = new TouchInput();
+        this.reset();
+        this.loop();
+    }
+    
+    reset() {
+        this.level = createLevel();
+        this.player = new Player(50, height - 150);
+        this.score = 0;
+        this.gameOver = false;
+    }
+    
+    update() {
+        this.input.update();
+        this.input.draw(ctx); // Immer Input zeichnen
+        
+        if (this.gameOver) return;
+        
+        this.player.update(this.input, this.level.platforms);
+        
+        // Coins einsammeln
+        this.level.coins.forEach(coin => {
+            if (!coin.collected) {
+                coin.update();
+                const dx = (this.player.x + this.player.w/2) - coin.x;
+                const dy = (this.player.y + this.player.h/2) - coin.y;
+                const dist = Math.sqrt(dx*dx + dy*dy);
+                
+                if (dist < coin.r + 20) {
+                    coin.collected = true;
+                    this.score += 10;
+                    document.getElementById('score').textContent = this.score;
+                    playSound('coin');
+                    createParticles(coin.x, coin.y, '#ffd93d', 8);
+                }
+            }
+        });
+        
+        // Level komplett?
+        if (this.level.coins.every(c => c.collected)) {
+            // Respawn Coins für Endlos-Spiel
+            setTimeout(() => {
+                this.level.coins.forEach(c => {
+                    c.collected = false;
+                    c.x = Math.random() * (width - 100) + 50;
+                });
+            }, 1000);
+        }
+        
+        updateParticles();
+    }
+    
+    draw() {
+        // Hintergrund
+        ctx.fillStyle = '#1a1a2e';
+        ctx.fillRect(0, 0, width, height);
+        
+        // Grid für Tiefe
+        ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i < width; i += 50) {
+            ctx.beginPath();
+            ctx.moveTo(i, 0);
+            ctx.lineTo(i, height);
+            ctx.stroke();
+        }
+        
+        // Entities
+        this.level.platforms.forEach(p => p.draw(ctx));
+        this.level.coins.forEach(c => c.draw(ctx));
+        drawParticles(ctx);
+        this.player.draw(ctx);
+        
+        // Touch-Controls oben drüber
+        this.input.draw(ctx);
+    }
+    
+    loop() {
+        this.update();
+        this.draw();
+        requestAnimationFrame(() => this.loop());
+    }
+}
+
+// Start
+let game = null;
+document.getElementById('startBtn').addEventListener('click', function() {
+    initAudio();
+    document.getElementById('startScreen').style.display = 'none';
+    if (!game) {
+        game = new Game();
+    }
+});
+
+// Prevent scrolling on mobile
+document.addEventListener('gesturestart', function (e) {
+    e.preventDefault();
+});
+</script>
+</body>
+</html>
